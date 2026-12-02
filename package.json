@@ -1,7 +1,7 @@
 {
   "name": "dsh-prompt-library",
-  "version": "0.3.0",
-  "description": "DSH Web GUI 的「提示词库」插件：保存常用提示词与模板，在输入框旁点 ▤ 取用，支持分类筛选、{{变量}}、追加插入、置顶与整库导入导出，并内置 13 套分类模板。",
+  "version": "0.4.0",
+  "description": "DSH Web GUI 的「提示词库」插件：保存常用提示词与模板，在输入框旁点 ▤ 取用，支持分类筛选、{{变量}}、追加插入、置顶、整库导入导出与内联灰字补全，并内置 13 套分类模板。",
   "private": true,
   "type": "module",
   "main": "lib/index.js",

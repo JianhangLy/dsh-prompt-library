@@ -15,6 +15,9 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    // 浮层要先量真实矩形再定位：放在 useLayoutEffect 里量，补偿才发生在浏览器绘制之前，
+    // 第一次打开也不会先闪在错误位置。宿主若只给 useEffect，退回它（靠 visibility 兜住闪帧）。
+    const useLayoutEffect = React.useLayoutEffect || React.useEffect
 
     const NS = 'dsh-prompt-library'
     const ENDPOINT = '/prompt-library'
@@ -296,6 +299,7 @@ window.__ModuleLoader__.load({
       undone: '已恢复「{title}」',
       pathLabel: '数据文件',
       backupLabel: '备份',
+      ghostHint: '输入开头与库里某条提示词一致时，在末尾灰字补出剩余部分（只读本机词库，不发请求）',
       listTitle: '全部提示词',
       listEmpty: '还没有提示词',
     }
@@ -372,6 +376,7 @@ window.__ModuleLoader__.load({
       undone: 'Restored "{title}"',
       pathLabel: 'Data file',
       backupLabel: 'Backup',
+      ghostHint: 'When the draft matches the start of a prompt in your library, the rest is shown as ghost text (local only, no request)',
       listTitle: 'All prompts',
       listEmpty: 'No prompts yet',
     }
@@ -394,6 +399,11 @@ window.__ModuleLoader__.load({
       '#pl-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}',
       '#pl-dialog .pl-danger{color:var(--dsw-alias-state-error-primary)}',
       '.pl-search:focus{border-color:rgba(127,127,127,.55) !important}',
+      // 输入框内联联想：贴在光标后的灰字，纯展示、不吃事件。
+      // 类名必须与「次级按钮」用的 .pl-ghost 区分：共用同一个类会让按钮继承这里的
+      // position/pointer-events，整排按钮叠在一起且点不动（设置页按钮重叠就是这么来的）。
+      '.pl-ghost-hint{position:fixed;z-index:2;pointer-events:none;user-select:none;white-space:pre;overflow:hidden;text-overflow:ellipsis;color:rgba(127,127,127,.85);letter-spacing:0;text-shadow:none}',
+      '#pl-settings .pl-ghost-toggle{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer}',
       '.pl-chips{display:flex;gap:6px;overflow-x:auto;padding:2px 0 3px}',
       // 浮层渲染在 [data-composer-card] 内，皮肤 patches 会强刷卡内所有 button
       // （蓝紫渐变底 + 亮边 + 光晕，全部 !important）。因此这里用 #pl-pop 提权到 ID 级，
@@ -771,6 +781,18 @@ window.__ModuleLoader__.load({
       setState({ open: false })
     }
 
+    // 浮层应该落在视口里的哪：水平贴按钮左边、垂直在按钮上方 8px。
+    // top 是浮层底边的视口 y（含了浮层自身高度之后才能换算成上边缘）。
+    function panelTarget(anchor, viewport) {
+      const width = Math.min(380, Math.max(260, viewport.width - 24))
+      const left = anchor
+        ? Math.min(Math.max(anchor.left, 12), Math.max(viewport.width - width - 12, 12))
+        : 12
+      const bottom = anchor ? Math.max(viewport.height - anchor.top + 8, 12) : 12
+      const maxHeight = Math.min(420, Math.max(viewport.height - bottom - 16, 160))
+      return { left, bottom, width, maxHeight, bottomEdge: viewport.height - bottom }
+    }
+
     // —— 输入框右侧按钮 ——
 
     function LibraryButton(props) {
@@ -825,6 +847,12 @@ window.__ModuleLoader__.load({
       const panelRef = React.useRef(null)
       const listRef = React.useRef(null)
       const searchRef = React.useRef(null)
+      // fixed 定位会被祖先的 transform/filter 改成「相对祖先」，这里记实测出的补偿量。
+      const [shift, setShift] = React.useState({ x: 0, y: 0 })
+      // 补偿收敛之前先把浮层藏起来，避免第一帧画在错误位置被看见。
+      const [settled, setSettled] = React.useState(false)
+      const correctRef = React.useRef(0)
+      const anchorRef = React.useRef(null)
 
       React.useEffect(() => {
         if (!state.open) return undefined
@@ -885,6 +913,45 @@ window.__ModuleLoader__.load({
         if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest' })
       }, [active, state.open, query, group])
 
+      // 每次打开（或换锚点）允许重新补偿；补偿量本身不用清零，
+      // 下一轮测量会直接算出正确值（多算一次也就收敛了）。
+      React.useEffect(() => {
+        if (state.anchor !== anchorRef.current) {
+          anchorRef.current = state.anchor
+          correctRef.current = 0
+        }
+      }, [state.anchor])
+
+      // 浮层用 position:fixed 贴按钮，占位图里却整体被推到了按钮右边，甚至被窗口裁掉：
+      // 只要有祖先带 transform / filter / backdrop-filter / will-change，浏览器就把 fixed
+      // 的包含块换成那个祖先，锚点算得再准也会偏。这里不去猜是哪个祖先，而是渲染后量一次
+      // 自己的真实矩形，把差值补回 left/bottom；带缩放的祖先最多三轮也能收敛。
+      useLayoutEffect(() => {
+        if (!state.open) return undefined
+        const element = panelRef.current
+        if (!element) return undefined
+        const rect = element.getBoundingClientRect()
+        if (rect.width === 0 || rect.height === 0) {
+          // 量不到（还没布局出来）就别卡在隐藏态。
+          setSettled(true)
+          return undefined
+        }
+        const target = panelTarget(state.anchor, { width: window.innerWidth, height: window.innerHeight })
+        const dx = Math.round(target.left - rect.left)
+        const dy = Math.round(target.bottomEdge - rect.height - rect.top)
+        if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) {
+          if (!settled) setSettled(true)
+          return undefined
+        }
+        if (correctRef.current >= 6) {
+          setSettled(true)
+          return undefined
+        }
+        correctRef.current += 1
+        setShift((prev) => ({ x: prev.x + dx, y: prev.y + dy }))
+        return undefined
+      }, [state.open, state.anchor, shift, query, group, draftForm, pending, settled])
+
       if (!state.open || state.owner !== owner) return null
 
       const groups = groupNames(state.prompts)
@@ -903,16 +970,13 @@ window.__ModuleLoader__.load({
       const list = selectPrompts(state.prompts, activeGroup, query)
       const index = list.length === 0 ? 0 : Math.min(active, list.length - 1)
 
-      const style = { left: 12, bottom: 12, width: 360, maxHeight: 360 }
-      if (state.anchor && typeof window !== 'undefined') {
-        const width = Math.min(380, Math.max(260, window.innerWidth - 24))
-        const left = Math.min(Math.max(state.anchor.left, 12), Math.max(window.innerWidth - width - 12, 12))
-        const bottom = Math.max(window.innerHeight - state.anchor.top + 8, 12)
-        const maxHeight = Math.min(420, Math.max(window.innerHeight - bottom - 16, 160))
-        style.left = left
-        style.bottom = bottom
-        style.width = width
-        style.maxHeight = maxHeight
+      const target = panelTarget(state.anchor, { width: window.innerWidth, height: window.innerHeight })
+      const style = {
+        left: target.left + shift.x,
+        bottom: target.bottom - shift.y,
+        width: target.width,
+        maxHeight: target.maxHeight,
+        visibility: settled ? 'visible' : 'hidden',
       }
 
       function writeDraft(text) {
@@ -1194,6 +1258,8 @@ window.__ModuleLoader__.load({
       const [group, setGroup] = React.useState(null)
       // 危险操作的二次确认：null 或 { kind: 'delete', prompt } / { kind: 'dissolve', name, count }。
       const [dialog, setDialog] = React.useState(null)
+      // 内联联想总开关，写在 localStorage，下拉层每次取草稿时现读。
+      const [ghostOn, setGhostOn] = React.useState(ghostEnabled())
       const mergeRef = React.useRef(null)
       const replaceRef = React.useRef(null)
 
@@ -1451,6 +1517,22 @@ window.__ModuleLoader__.load({
 
       const dataFiles = state.path === '' ? null : h('p', { className: 'pl-field-hint pl-path' },
         t('pathLabel') + '：' + state.path + (state.backupPath ? ' · ' + t('backupLabel') + '：' + state.backupPath : ''))
+
+      const ghostRow = h('label', { className: 'pl-ghost-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked: ghostOn,
+          onChange: () => {
+            const next = !ghostOn
+            setGhostOn(next)
+            try {
+              window.localStorage.setItem(GHOST_ENABLED_KEY, next ? 'on' : 'off')
+            } catch {
+              // 隐私模式下写不进去，就只在本次页面内生效
+            }
+          },
+        }),
+        t('ghostHint'))
 
       const groupBlock = h('div', { className: 'pl-field' },
         h('span', { className: 'pl-field-label' }, t('groupManage')),
@@ -1713,6 +1795,7 @@ window.__ModuleLoader__.load({
         state.loading && !state.loaded ? h('p', { className: 'pl-field-hint' }, t('loading')) : null,
         state.error ? h('p', { className: 'pl-status-error' }, state.error) : null,
         dataFiles,
+        ghostRow,
         groupBlock,
         undoBar,
         dialogNode,
@@ -1737,97 +1820,310 @@ window.__ModuleLoader__.load({
           rows))
     }
 
-    // 临时探针：把浮层里分类按钮/条目的最终计算样式回传给宿主，用于排查外部皮肤的强制覆盖。
-    // 颜色定稿后即可删除这一整段与宿主侧的 /__diag 路由。
-    function probeComputedStyle() {
-      try {
-        const host = document.createElement('div')
-        host.setAttribute('data-pl-probe', '1')
-        host.style.cssText = 'position:fixed;left:-9999px;top:0;width:320px;pointer-events:none'
-        host.innerHTML =
-          '<div class="pl-pop" style="position:static">' +
-          '<div class="pl-chips"><button class="pl-chip">探针</button>' +
-          '<button class="pl-chip pl-chip-active">选中</button></div>' +
-          '<div class="pl-list"><button class="pl-item"><span class="pl-item-title">标题</span></button></div>' +
-          '</div>'
-        // 探针必须挂在浮层真实所处的上下文里：皮肤是按 [data-composer-card] 刷按钮的，
-        // 挂在 body 上会读到一份「没被皮肤碰过」的假干净样式（上一轮就栽在这）。
-        const anchor = document.getElementById('pl-pop')
-          || document.querySelector('[data-composer-card]')
-          || document.body
-        anchor.appendChild(host)
-        const read = (element) => {
-          const style = getComputedStyle(element)
-          return {
-            background: style.backgroundColor,
-            image: style.backgroundImage,
-            border: style.borderColor,
-            shadow: style.boxShadow,
-            color: style.color,
-            height: style.height,
-            fontSize: style.fontSize,
-            appearance: style.appearance,
-          }
-        }
-        const chip = host.querySelector('.pl-chip')
-        const active = host.querySelector('.pl-chip-active')
-        const item = host.querySelector('.pl-item')
-        const rules = []
-        for (const sheet of Array.from(document.styleSheets || [])) {
-          let list
-          try {
-            list = sheet.cssRules
-          } catch {
-            continue
-          }
-          for (const rule of Array.from(list || [])) {
-            const text = rule.cssText || ''
-            if (!/pl-(chip|item)|button/.test(text)) continue
-            if (!/background|border/.test(text)) continue
-            rules.push((sheet.href || 'inline') + ' :: ' + text.slice(0, 400))
-            if (rules.length >= 24) break
-          }
-        }
-        const liveChip = document.querySelector('#pl-pop .pl-chip')
-        const liveItem = document.querySelector('#pl-pop .pl-item')
-        // 「新建」按钮在设置页才有；用同 ID 的探针节点复算，页面已停在设置页时顺手读真实节点。
-        const settingsHost = document.createElement('div')
-        settingsHost.id = 'pl-settings'
-        settingsHost.style.cssText = 'position:fixed;left:-9999px;top:0'
-        settingsHost.innerHTML = '<button type="button" class="pl-ghost pl-create">新建</button>' +
-          '<button type="button" class="pl-ghost pl-save-probe">保存</button>'
-        document.body.appendChild(settingsHost)
-        const createProbe = settingsHost.querySelector('.pl-create')
-        const ghostProbe = settingsHost.querySelector('.pl-save-probe')
-        const liveCreate = document.querySelector('#pl-settings .pl-create')
-        const liveGhost = document.querySelector('#pl-settings .pl-ghost')
-        const payload = {
-          at: new Date().toISOString(),
-          skin: document.documentElement.getAttribute('data-dsh-skin'),
-          insideCard: Boolean(document.querySelector('[data-composer-card]')),
-          styleTags: document.querySelectorAll('style[data-plugin]').length,
-          sheets: (document.styleSheets || []).length,
-          rules,
-          chip: read(chip),
-          active: read(active),
-          item: read(item),
-          liveChip: liveChip ? read(liveChip) : null,
-          liveItem: liveItem ? read(liveItem) : null,
-          create: read(createProbe),
-          ghost: read(ghostProbe),
-          liveCreate: liveCreate ? read(liveCreate) : null,
-          liveGhost: liveGhost ? read(liveGhost) : null,
-        }
-        host.remove()
-        settingsHost.remove()
-        fetch(ENDPOINT + '/__diag', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        }).catch(() => {})
-      } catch {
-        /* 探针失败不影响插件 */
+    // ── 输入框内联联想（灰字预测） ──────────────────────────────
+    // 只把模型预测的「接下来会打的字」画在光标后，不写进文档；
+    // Tab 接受时走 captureInsertion + insertText，撤销由 Lexical 原生 history 负责，
+    // 所以这里不维护自己的撤销栈，也不拦 Ctrl+Z。
+    const GHOST_MIN_CHARS = 2
+    const GHOST_MAX_SUFFIX = 60
+    const GHOST_ENABLED_KEY = 'dsh-prompt-library:ghost'
+
+    // 只比较「实字」：全角转半角、统一小写、去掉空白与标点。
+    function normalizeForMatch(text) {
+      return String(text || '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[\s\u3000]+/g, '')
+        .replace(/[\p{P}\p{S}]+/gu, '')
+    }
+
+    // 库条目里的 {{变量}} 不参与比对，也不该作为补全显示出来。
+    function stripPlaceholders(text) {
+      return String(text || '').replace(/\{\{[^{}]*\}\}/g, '')
+    }
+
+    // 已输入文本是否就是 body 的开头（忽略空白/标点/大小写）；是则返回剩余后缀。
+    function suffixAfterPrefix(body, draft) {
+      const target = normalizeForMatch(draft)
+      if (target === '') return ''
+      let built = ''
+      let index = 0
+      while (index < body.length && built.length < target.length) {
+        const piece = normalizeForMatch(body[index])
+        index += 1
+        if (piece === '') continue
+        if (!target.startsWith(built + piece)) return ''
+        built += piece
       }
+      if (built !== target) return ''
+      const rest = body.slice(index).replace(/^[\s\u3000]+/, '')
+      const line = rest.split('\n')[0].replace(/[\s\u3000]+$/, '')
+      if (line === '' || /^[\p{P}\p{S}]+$/u.test(line)) return ''
+      return line.slice(0, GHOST_MAX_SUFFIX)
+    }
+
+    function ghostEnabled() {
+      try {
+        return window.localStorage.getItem(GHOST_ENABLED_KEY) !== 'off'
+      } catch {
+        return true
+      }
+    }
+
+    // 只匹配提示词库：库条目按正文归一化后建一次索引，草稿变了才重算。
+    // 命中规则 = 「已输入文本是这条正文的开头」，命中多条时取正文最长（最具体）的那条，
+    // 并列再取最近用过的；不做模糊相似度，避免打一半就弹出无关补全。
+    function matchLibrary(draft) {
+      const prompts = store.prompts || []
+      if (!Array.isArray(prompts) || prompts.length === 0) return null
+      let index = matchIndexCache.get(prompts)
+      if (!index) {
+        index = prompts
+          .map((prompt) => ({ prompt, body: stripPlaceholders(prompt && prompt.body), norm: normalizeForMatch(stripPlaceholders(prompt && prompt.body)) }))
+          .filter((item) => item.norm.length > 0)
+        matchIndexCache.set(prompts, index)
+      }
+      let best = null
+      for (const item of index) {
+        const suffix = suffixAfterPrefix(item.body, draft)
+        if (suffix === '') continue
+        if (!best) {
+          best = { prompt: item.prompt, suffix, weight: item.norm.length }
+          continue
+        }
+        const newer = (item.prompt.lastUsedAt || 0) > (best.prompt.lastUsedAt || 0)
+        if (item.norm.length > best.weight || (item.norm.length === best.weight && newer)) {
+          best = { prompt: item.prompt, suffix, weight: item.norm.length }
+        }
+      }
+      return best
+    }
+
+    function composerRoot() {
+      const active = document.activeElement
+      if (active && typeof active.closest === 'function') {
+        const inside = active.closest('[data-composer-input]')
+        if (inside) return inside
+      }
+      return document.querySelector('[data-composer-input]')
+    }
+
+    function lastTextNode(node) {
+      if (!node) return null
+      if (node.nodeType === 3) return node
+      for (let index = node.childNodes.length - 1; index >= 0; index -= 1) {
+        const found = lastTextNode(node.childNodes[index])
+        if (found) return found
+      }
+      return null
+    }
+
+    // 最后一个叶子节点：文本节点，或者收尾的空元素（<br>、空段落）。
+    function lastLeaf(node) {
+      if (!node) return null
+      if (node.nodeType !== 1) return node
+      if (node.childNodes.length === 0) return node
+      for (let index = node.childNodes.length - 1; index >= 0; index -= 1) {
+        const found = lastLeaf(node.childNodes[index])
+        if (found) return found
+      }
+      return null
+    }
+
+    function firstRect(range) {
+      const rects = Array.from(range.getClientRects()).filter((item) => item.height > 0)
+      return rects.length > 0 ? rects[0] : null
+    }
+
+    const matchIndexCache = new WeakMap()
+
+    // 锚点固定在「已输入文本的最后一个字符之后」：多行时就是最后一行行尾（= 文本块末尾）。
+    // 与光标位置无关——光标停在句子中间时，灰字也不许盖住后面已输入的字。
+    // 注意：必须把边界塌陷在**文本节点内部**。塌陷到容器末尾（元素边界）时 Chromium 返回
+    // 空矩形列表 + 全零包围盒（实测 count:0 / 0,0,0,0），锚点算不出来，灰字会整条消失。
+    function textEndPoint(root) {
+      if (!root) return null
+      const leaf = lastLeaf(root)
+      let rect = null
+      if (leaf && leaf.nodeType === 3 && leaf.length > 0) {
+        const range = document.createRange()
+        range.setStart(leaf, leaf.length)
+        range.collapse(true)
+        rect = firstRect(range)
+      }
+      if (!rect && leaf && leaf.nodeType === 1) {
+        // 末尾是收尾的 <br> 或空段落：量这个元素本身，锚点落在新行行首。
+        const range = document.createRange()
+        range.selectNode(leaf)
+        rect = firstRect(range)
+      }
+      if (!rect && leaf && leaf.nodeType === 3) {
+        // 兜底：量最后一个字符，用它的右边界当锚点。
+        const range = document.createRange()
+        range.setStart(leaf, Math.max(0, leaf.length - 1))
+        range.setEnd(leaf, leaf.length)
+        const charRect = firstRect(range)
+        if (charRect) rect = { left: charRect.right, top: charRect.top, height: charRect.height }
+      }
+      if (!rect) {
+        const box = root.getBoundingClientRect()
+        if (!box || box.height <= 0) return null
+        rect = { left: box.left, top: box.top, height: box.height }
+      }
+      const card = (root.closest && root.closest('[data-composer-card]')) || root
+      const base = card.getBoundingClientRect()
+      // 字号/字重/字距一律量自末尾的真实文本节点，而不是根容器：
+      // 根容器的 computedStyle 是占位符那一档，比正文大一号，灰字因此显得比正文大。
+      const node = leaf && leaf.nodeType === 3 ? leaf : lastTextNode(root)
+      const source = node && node.parentElement ? node.parentElement : root
+      const computed = window.getComputedStyle(source && source.nodeType === 1 ? source : root)
+      const height = Math.round(rect.height || 20)
+      // 行高与盒高用同一个值，文字才会落在与正文一致的基线上：
+      // computed 的行高是真值，但带内边距的元素上会与光标矩形差几像素，差太多就回落矩形高。
+      const rawLineHeight = computed.lineHeight && /px$/.test(computed.lineHeight) ? Math.round(parseFloat(computed.lineHeight)) : height
+      const boxHeight = Math.abs(rawLineHeight - height) <= 3 ? rawLineHeight : height
+      // 灰字用 position:fixed，直接吃视口坐标：不再减卡片偏移，避免被祖先的
+      // position/transform 带偏（上一版就是因此跑到整页上）。
+      return {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        height: boxHeight,
+        maxWidth: Math.max(80, Math.round(base.right - rect.left - 10)),
+        fontFamily: computed.fontFamily || 'inherit',
+        fontSize: computed.fontSize || 'inherit',
+        fontWeight: computed.fontWeight || 'inherit',
+        letterSpacing: computed.letterSpacing && computed.letterSpacing !== 'normal' ? computed.letterSpacing : 'normal',
+        lineHeight: boxHeight + 'px',
+      }
+    }
+
+    // 选着一段文字时不显示：此时 Tab 是「替换选区」还是「接受补全」说不清。
+    function hasSelection() {
+      const selection = window.getSelection()
+      return Boolean(selection && selection.rangeCount > 0 && !selection.isCollapsed)
+    }
+
+    // 光标是否正好在文本末尾：只有这时 Tab 才插入补全，避免把半句话插进句子中间。
+    function caretAtTextEnd(root) {
+      if (!root) return false
+      const selection = window.getSelection()
+      if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) return false
+      const range = selection.getRangeAt(0)
+      if (!root.contains(range.startContainer)) return false
+      const probe = document.createRange()
+      probe.selectNodeContents(root)
+      probe.setEnd(range.startContainer, range.startOffset)
+      return probe.toString().length === root.textContent.length
+    }
+
+    
+
+    function GhostHint(props) {
+      const draft = props.useInput((input) => input.draft)
+      const [ghost, setGhost] = React.useState(null)
+      const textRef = React.useRef('')
+      const actionsRef = React.useRef(props.inputActions)
+      const skipUntilRef = React.useRef(0)
+
+      actionsRef.current = props.inputActions
+
+      const drop = React.useCallback(() => {
+        textRef.current = ''
+        setGhost(null)
+      }, [])
+
+      React.useEffect(() => {
+        drop()
+        if (!ghostEnabled()) return undefined
+        if (typeof draft !== 'string') return undefined
+        if (normalizeForMatch(draft).length < GHOST_MIN_CHARS) return undefined
+        if (Date.now() < skipUntilRef.current) return undefined
+        // 只认提示词库：命中就立刻画出来，纯本地计算，不发请求；不命中就什么都不做。
+        const hit = matchLibrary(draft)
+        if (!hit) return undefined
+        if (hasSelection()) return undefined
+        const box = textEndPoint(composerRoot())
+        if (!box) return undefined
+        textRef.current = hit.suffix
+        setGhost({ text: hit.suffix, box })
+        return undefined
+      }, [draft, drop])
+
+      React.useEffect(() => {
+        const onKeyDown = (event) => {
+          if (textRef.current === '') return
+          if (event.key === 'Escape') {
+            // Esc 同时会关宿主自己的弹层，这里不抢事件，只把灰字撤掉并静默半分钟。
+            skipUntilRef.current = Date.now() + 30000
+            drop()
+            return
+          }
+          if (event.key !== 'Tab' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
+          // 斜杠/@ 菜单开着时 Lexical 已经 preventDefault，让给菜单。
+          if (event.defaultPrevented) return
+          // 只认「光标在文本末尾」：光标停在句中时灰字仍显示在末尾，但 Tab 不抢。
+          if (!caretAtTextEnd(composerRoot())) return
+          event.preventDefault()
+          const actions = actionsRef.current
+          const span = actions && typeof actions.captureInsertion === 'function' ? actions.captureInsertion() : null
+          if (span && actions && typeof actions.insertText === 'function') {
+            actions.insertText(textRef.current, span)
+          }
+          skipUntilRef.current = Date.now() + 1200
+          drop()
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [drop])
+
+      // 输入框滚动、换行、改窗口大小时，灰字要跟着光标走；光标离开输入框就撤掉。
+      React.useEffect(() => {
+        if (!ghost) return undefined
+        const reposition = () => {
+          const active = document.activeElement
+          if (!active || typeof active.closest !== 'function' || !active.closest('[data-composer-input]')) {
+            drop()
+            return
+          }
+          // 选一段文字时撤掉灰字：此时 Tab 的含义不确定。
+          if (hasSelection()) {
+            drop()
+            return
+          }
+          const box = textEndPoint(composerRoot())
+          if (!box) return
+          setGhost((current) => {
+            if (!current) return current
+            const same = current.box.left === box.left && current.box.top === box.top &&
+              current.box.height === box.height && current.box.maxWidth === box.maxWidth
+            return same ? current : { ...current, box }
+          })
+        }
+        window.addEventListener('scroll', reposition, true)
+        window.addEventListener('resize', reposition)
+        const timer = window.setInterval(reposition, 400)
+        return () => {
+          window.removeEventListener('scroll', reposition, true)
+          window.removeEventListener('resize', reposition)
+          window.clearInterval(timer)
+        }
+      }, [ghost === null, drop])
+
+      if (!ghost) return null
+      return h('div', {
+        className: 'pl-ghost-hint',
+        style: {
+          left: ghost.box.left + 'px',
+          top: ghost.box.top + 'px',
+          height: ghost.box.height + 'px',
+          maxWidth: ghost.box.maxWidth + 'px',
+          lineHeight: ghost.box.lineHeight,
+          fontFamily: ghost.box.fontFamily,
+          fontSize: ghost.box.fontSize,
+          fontWeight: ghost.box.fontWeight,
+          letterSpacing: ghost.box.letterSpacing,
+        },
+      }, ghost.text)
     }
 
     return {
@@ -1840,11 +2136,6 @@ window.__ModuleLoader__.load({
           document.head.appendChild(tag)
           return () => tag.remove()
         }, 'dsh-prompt-library: styles')
-
-        ctx.effect(() => {
-          const timer = setTimeout(probeComputedStyle, 2500)
-          return () => clearTimeout(timer)
-        }, 'dsh-prompt-library: style-probe')
 
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-prompt-library: dictionaries')
 
@@ -1888,6 +2179,14 @@ window.__ModuleLoader__.load({
           order: OVERLAY_ORDER,
           locale: NS,
         }, LibraryPanel))
+
+        // 灰字补全排在斜杠/@ 菜单与确认弹层之后、取用浮层之前，任何菜单打开时都在它们下面。
+        ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({
+          name: 'conversation.input.overlay',
+          id: 'prompt-library-ghost',
+          order: 5,
+          locale: NS,
+        }, GhostHint))
 
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
